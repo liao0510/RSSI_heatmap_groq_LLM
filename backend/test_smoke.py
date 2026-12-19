@@ -10,15 +10,15 @@ walls=[[10 if x in (0,w-1) or y in (0,h-1) or (x==15 and 4<=y<=24) else 0 for x 
 forbidden=[[1 if x==5 and y==5 else 0 for x in range(w)] for y in range(h)]
 indoor=[1 if (0<x<w-1 and 0<y<h-1 and walls[y][x]==0) else 0 for y in range(h) for x in range(w)]
 p={'map':{'width':w,'height':h,'wall_map':walls,'forbidden':forbidden},'indoor':indoor,'aps':[],'clients':[],'total_ap':5}
-assert t.get('/api/health').json()['version']=='5.0'
+assert t.get('/api/health').json()['version']=='7.0'
 assert t.post('/api/recommend',json=p).status_code==503
 r=t.post('/api/map-state',json=p)
 assert r.status_code==200,r.text
 state=r.json()
-assert state['map']['width']==30 and state['spatial_tiles']['grid']=='10x10'
-assert state['wall_runs']['segments'] and state['legal_candidates']
-assert all(walls[a['y']][a['x']]==0 and not forbidden[a['y']][a['x']] for a in state['legal_candidates'])
-assert len(state['legal_candidates']) <= 49
+assert state['map'][0]==30 and len(state['tiles'])==10
+assert state['walls'] and state['candidates']
+assert all(walls[a[2]][a[1]]==0 and not forbidden[a[2]][a[1]] for a in state['candidates'])
+assert len(state['candidates']) <= 36
 
 def fake_groq(messages,max_tokens,response_format=None):
     if response_format:

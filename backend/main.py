@@ -14,7 +14,7 @@ STYLE_FILE=ROOT/'AI_AGENT_STYLE.md'
 def style_text():
     # Re-read on each request: updating the Markdown does not require modifying Python.
     return STYLE_FILE.read_text(encoding='utf-8')
-app=FastAPI(title='RSSI Heatmap — Groq LLM Agent',version='5.0')
+app=FastAPI(title='RSSI Heatmap — Groq LLM Agent',version='7.0')
 # GitHub Pages is a separate HTTPS origin. CORS is NOT access control.
 allowed_origins=[u.strip().rstrip('/') for u in os.getenv(
     'CORS_ORIGINS', 'https://liao0510.github.io,http://localhost:5500,http://127.0.0.1:5500'
@@ -106,7 +106,7 @@ def rx_vector(ax,ay,xs,ys,loss,power,freq):
 
 
 def map_tiles(prep, sx, sy, best, threshold, parts=10):
-    """Compact spatial wall/forbidden/weakness distribution, no location optimization."""
+    """100 compact tiles: [wall%, indoor-deployable%, weak RSSI%]."""
     w,h,walls,forbidden,valid,usable,loss=prep
     tiles=[]
     for gy in range(parts):
@@ -117,16 +117,12 @@ def map_tiles(prep, sx, sy, best, threshold, parts=10):
             if x1<=x0 or y1<=y0:
                 row.append(None);continue
             area=walls[y0:y1,x0:x1]
-            indoor=valid[y0:y1,x0:x1]
-            place=usable[y0:y1,x0:x1]
-            s=(sx>=x0)&(sx<x1)&(sy>=y0)&(sy<y1)
-            vals=best[s]
-            # [wall %, forbidden %, indoor %, weak % of RF samples, dominant wall material]
-            nonzero=area[area>0]
-            mat=int(np.bincount(nonzero).argmax()) if len(nonzero) else 0
-            row.append([int(round(np.mean(area!=0)*100)),int(round(np.mean(forbidden[y0:y1,x0:x1]!=0)*100)),
-                        int(round(np.mean(indoor)*100)),
-                        int(round(np.mean(vals<threshold)*100)) if len(vals) else None,mat])
+            legal=usable[y0:y1,x0:x1]
+            samples=(sx>=x0)&(sx<x1)&(sy>=y0)&(sy<y1)
+            vals=best[samples]
+            row.append([int(round(np.mean(area!=0)*100)),
+                        int(round(np.mean(legal)*100)),
+                        int(round(np.mean(vals<threshold)*100)) if len(vals) else None])
         tiles.append(row)
     return tiles
 
@@ -146,7 +142,7 @@ def wall_segments(walls, max_segments=320):
     return segments,False
 
 
-def make_anchors(prep,aps,best,sx,sy,threshold,grid=7):
+def make_anchors(prep,aps,best,sx,sy,threshold,grid=6):
     """Geometry-only legal candidate generation, not a greedy or RSSI-scored search."""
     w,h,walls,forbidden,valid,usable,loss=prep
     occupied={(int(a['x']),int(a['y'])) for a in aps}
@@ -179,36 +175,185 @@ def make_anchors(prep,aps,best,sx,sy,threshold,grid=7):
 
 
 def map_context(p,prep):
-    """One compact JSON snapshot for each LLM call; only RF measurement, no placement scoring."""
+    """Token-lean LLM snapshot; full map stays on server for legal-coordinate validation.
+
+    Map is 10x10 summarized, not a lossless 100x100 wall_map. Wall runs prioritize
+    longer obstacles, with truncation explicitly reported, to avoid misleading claims.
+    No score-based candidate optimization: 6x6 geometry-only regional anchors.
+    """
     w,h,walls,forbidden,valid,usable,loss=prep
     iy,ix=np.where(valid)
-    stride=max(1,math.ceil(len(ix)/450))
+    stride=max(1,math.ceil(len(ix)/400))
     sx,sy=ix[::stride],iy[::stride]
     best=np.full(len(sx),-np.inf,dtype=np.float32)
     for a in p.aps:
         best=np.maximum(best,rx_vector(int(a['x']),int(a['y']),sx,sy,loss,float(a.get('power',p.power)),p.freq))
     covered=best>=p.threshold
     avg=round(float(np.mean(best)),1) if p.aps and len(best) else None
-    current={'avg_rssi_dbm':avg,'coverage_pct':round(100*float(covered.mean()),1) if len(best) else 0,
-             'sampled_cells':len(sx),'indoor_cells':int(valid.sum()),'weak_sampled_cells':int((~covered).sum())}
-    segments,truncated=wall_segments(walls,max_segments=160)
-    anchors=make_anchors(prep,p.aps,best,sx,sy,p.threshold)
+    current={'avg_dbm':avg,'coverage_pct':round(100*float(covered.mean()),1) if len(best) else 0,
+             'sample_n':len(sx),'indoor_n':int(valid.sum())}
+    all_segments,_=wall_segments(walls,max_segments=w*h)
+    # Prioritize longer, more informative wall runs, not simply the first rows.
+    wall_limit=int(os.getenv('GROQ_WALL_RUN_LIMIT','48'))
+    wall_limit=max(0,min(wall_limit,100))
+    segments=sorted(sorted(all_segments,key=lambda s: (-(s[2]-s[1]+1),s[0],s[1]))[:wall_limit],key=lambda s:(s[0],s[1]))
+    anchors=make_anchors(prep,p.aps,best,sx,sy,p.threshold,grid=6)
     context={
-       'map':{'width':w,'height':h,'cell_m':0.1,'origin':'top-left','axes':'x right,y down'},
-       'ap_budget':{'total':p.total_ap,'placed':len(p.aps),'remaining':p.total_ap-len(p.aps)},
-       'aps':[{'x':int(a['x']),'y':int(a['y'])} for a in p.aps],
-       'clients':[[int(c['x']),int(c['y'])] for c in p.clients[:20]],
-       'radio':{'power_dbm':p.power,'freq_mhz':p.freq,'rssi_threshold_dbm':p.threshold,'coverage_weight':p.coverage_weight},
-       'materials_loss_db_per_cell':p.material_losses,
-       'current_rf_sample':current,
-       'spatial_tiles':{'grid':'10x10','columns':'left-to-right','rows':'top-to-bottom',
-           'entry':'[wall%,forbidden%,indoor%,weak_sample%,major_wall_material_id]',
-           'values':map_tiles(prep,sx,sy,best,p.threshold)},
-       'wall_runs':{'format':'[y,x_start,x_end,material_id]','segments':segments,'truncated':truncated},
-       'legal_candidates':anchors,
-       'candidate_note':'Geometry-only evenly distributed legal empty points, not ranked by any numerical optimizer. Choose ID by reasoning over obstacles, signal weak tiles, existing AP locations, and total AP budget.'
+       'map':[w,h,0.1], # width,height,cell size (metres), origin top-left
+       'budget':[p.total_ap,len(p.aps),p.total_ap-len(p.aps)], # total,placed,remaining
+       'aps':[[int(a['x']),int(a['y'])] for a in p.aps],
+       'radio':[p.power,p.freq,p.threshold,round(p.coverage_weight,2)],
+       'loss_db':{k:v for k,v in p.material_losses.items() if int(k)!=0},
+       'rf':current,
+       'tiles':map_tiles(prep,sx,sy,best,p.threshold), # row-major 10x10 [wall%,deployable%,weak%]
+       'walls':segments, # [y,x0,x1,material] longest first, then sorted spatially
+       'walls_partial':len(all_segments)>len(segments),
+       'candidates':[[a['id'],a['x'],a['y']] for a in anchors],
     }
-    return context,best,(sx,sy)
+    return context,best,(sx,sy),anchors
+
+
+
+def rectangles_for_values(array, include):
+    """Lossless 2D RLE: rectangles [x0,y0,x1,y1,value], inclusive coordinates.
+
+    Identical horizontal runs on consecutive rows merge into one rectangle.
+    No segments are discarded: this is for LLM map understanding, not an optimizer.
+    """
+    height,width=array.shape
+    finished=[]
+    active={}
+    for y in range(height):
+        row=array[y]
+        runs=[]
+        x=0
+        while x<width:
+            v=int(row[x]); x0=x
+            while x<width and int(row[x])==v:
+                x+=1
+            if include(v):
+                runs.append((x0,x-1,v))
+        current=set(runs)
+        for key,rect in active.items():
+            if key not in current:
+                finished.append(rect)
+        updated={}
+        for key in runs:
+            if key in active:
+                rect=active[key]
+                rect[3]=y
+                updated[key]=rect
+            else:
+                x0,x1,v=key
+                updated[key]=[x0,y,x1,y,v]
+        active=updated
+    finished.extend(active.values())
+    return sorted(finished,key=lambda r:(r[1],r[0],r[2],r[3]))
+
+
+def full_map_layout(prep):
+    """Complete, lossless walls/forbidden/indoor geometry for every chat turn."""
+    w,h,walls,forbidden,valid,usable,loss=prep
+    # indoor mask must be reconstructed from valid OR wall cells; use user's indoor
+    # input separately in build_chat_report, not the 'valid' RF mask.
+    return {
+        'rect_format':'[x0,y0,x1,y1,value], inclusive; coordinates origin top-left',
+        'walls_rect':rectangles_for_values(walls,lambda v:v!=0),
+        'forbidden_rect':rectangles_for_values(forbidden,lambda v:v!=0),
+    }
+
+
+def parse_explicit_aps(message):
+    """Accept 'AP1:(51,35)、AP2(21,35)' in user questions.
+
+    Unnamed coordinates (e.g., asking about a new location) are never treated as
+    already deployed APs. Duplicated AP indexes do not create extra APs.
+    """
+    matches=re.findall(r'(?i)AP\s*(\d{1,2})\s*[:：=]?\s*[（(]\s*(\d{1,3})\s*[,，]\s*(\d{1,3})\s*[)）]',message)
+    if not matches:
+        return None
+    # Treat written coordinates as existing APs only when context says so.
+    # Otherwise 'AP3:(...) 好嗎？' might just be a hypothetical question.
+    if not re.search(r'目前|現有|已放|已部署|已設|現在|既有',message) and not any(int(m[0])==1 for m in matches):
+        return None
+    ap_by_index={}
+    for index,x,y in matches:
+        ap_by_index[int(index)]={'x':int(x),'y':int(y)}
+    return [ap_by_index[n] for n in sorted(ap_by_index)]
+
+
+def is_multi_ap_request(message):
+    """Route multi-AP chat questions to the dedicated validated planning path."""
+    ap=bool(re.search(r'AP|基地台|存取點',message,re.I))
+    planning=bool(re.search(r'推薦|規劃|部署|放置|位置|安排|生成|產生|放哪|怎麼放',message))
+    many=bool(re.search(r'剩餘|剩下|其餘|全部|所有|每顆|各顆|多顆|一次|分別|三顆|三個|二顆|兩顆|四顆|五顆|六顆|\d+\s*(?:顆|個)',message))
+    return ap and planning and many
+
+
+def multi_ap_schema(anchors):
+    ids=[a['id'] for a in anchors]
+    return {'type':'json_schema','json_schema':{'name':'multi_ap_placement_plan','strict':True,'schema':{
+       'type':'object','properties':{
+           'plan':{'type':'array','items':{'type':'object','properties':{
+               'candidate_id':{'type':'string','enum':ids},
+               'reason':{'type':'string'},'note':{'type':'string'}},
+               'required':['candidate_id','reason','note'],'additionalProperties':False}}},
+       'required':['plan'],'additionalProperties':False}}}
+
+
+def chat_report(p,prep,ctx,spot):
+    w,h,walls,forbidden,valid,usable,loss=prep
+    indoor=np.asarray(p.indoor,dtype=np.int8).reshape(h,w)
+    layout=full_map_layout(prep)
+    layout['indoor_rect']=rectangles_for_values(indoor,lambda v:v==1)
+    report={'map_state':ctx,'complete_layout':layout,'exact_mentioned_coords':spot}
+    # Explicit status helps audit that chat does not silently drop candidates.
+    return report
+
+
+def plan_many_aps(p,prep,ctx,anchors,report):
+    remaining=p.total_ap-len(p.aps)
+    if remaining<=0:
+        return {'reply':'目前已達總 AP 數量上限，沒有剩餘位置需要規劃。','mode':'multi_ap_plan','plan':[],'model':model()}
+    occupied={(int(a['x']),int(a['y'])) for a in p.aps}
+    allowed={a['id']:a for a in anchors if (a['x'],a['y']) not in occupied}
+    if len(allowed)<remaining:
+        raise HTTPException(422,f'合法候選點不足：需要 {remaining} 個，目前只有 {len(allowed)} 個。')
+    instruction=(
+       f'使用者要求一次規劃剩餘 {remaining} 顆 AP。請在完整地圖布局、現有 AP、總預算與合法 candidates 中，'
+       f'同時選出剛好 {remaining} 個不同 candidate_id；不能重複、不能虛構候選點。'
+       '先規劃整體分區、減少隔牆與覆蓋重疊，不要只選當前最弱位置。'
+       '以 JSON plan 陣列輸出，每項 candidate_id、reason、note；reason/note 20字內。'
+       '由後端依編號還原座標及驗證，不得宣稱全域最優。'
+    )
+    messages=[
+        {'role':'system','content':style_text()+'\n'+instruction},
+        {'role':'user','content':'以下 JSON 含無省略的完整地圖矩形布局、目前 AP、預算、RSSI 分區及全部候選 ID。請一次選出所有剩餘 AP：\n'+json.dumps(report,ensure_ascii=False,separators=(',',':'))},
+        {'role':'user','content':p.message},
+    ]
+    raw=call_groq(messages,max_tokens=min(1100,220+remaining*140),response_format=multi_ap_schema(anchors))
+    try:
+        decoded=json.loads(raw)
+        choices=decoded['plan']
+    except (ValueError,KeyError,TypeError) as exc:
+        raise HTTPException(502,'Groq 未回傳有效的多 AP 規劃 JSON，請重試。') from exc
+    if not isinstance(choices,list) or len(choices)!=remaining:
+        raise HTTPException(502,f'Groq 應回傳 {remaining} 顆 AP，但實際筆數不符。')
+    selected=set();plan=[]
+    for i,item in enumerate(choices):
+        cid=item.get('candidate_id') if isinstance(item,dict) else None
+        anchor=allowed.get(cid)
+        if not anchor or cid in selected:
+            raise HTTPException(502,'Groq 回傳重複或不合法 AP 候選點，已拒絕結果。請重試。')
+        selected.add(cid)
+        x,y=anchor['x'],anchor['y']
+        if not prep[5][y,x] or (x,y) in occupied:
+            raise HTTPException(502,'Groq 回傳位置不合法，已拒絕結果。')
+        plan.append({'ap':len(p.aps)+i+1,'candidate_id':cid,'x':x,'y':y,
+                     'reason':compact(item.get('reason')),'note':compact(item.get('note'))})
+    message='\n\n'.join(f"AP{a['ap']}\n位置:({a['x']}, {a['y']})\n理由:{a['reason']}\n備註:{a['note']}" for a in plan)
+    return {'reply':message,'mode':'multi_ap_plan','plan':plan,'model':model(),
+            'map_included':True,'candidates_included':True,'map_layout_complete':True}
 
 
 def compact(text,limit=20):
@@ -241,6 +386,16 @@ def call_groq(messages, max_tokens=160, response_format=None):
                 'max_completion_tokens':max_tokens,'reasoning_effort':'low'}
         if response_format is not None:kwargs['response_format']=response_format
         response=client().chat.completions.create(**kwargs)
+        usage=getattr(response,'usage',None)
+        if usage is not None:
+            pt=getattr(usage,'prompt_tokens',None)
+            ct=getattr(usage,'completion_tokens',None)
+            total=getattr(usage,'total_tokens',None)
+            details=getattr(usage,'prompt_tokens_details',None)
+            cached=getattr(details,'cached_tokens',None) if details else None
+            print(f'[Groq Tokens] model={model()} input={pt} output={ct} total={total} cached={cached}',flush=True)
+        else:
+            print('[Groq Tokens] API 未提供 usage 資訊',flush=True)
         content=response.choices[0].message.content
         if not content:raise ValueError('模型沒有回傳內容，請確認 max_completion_tokens。')
         return content.strip()
@@ -251,38 +406,49 @@ def call_groq(messages, max_tokens=160, response_format=None):
         # Upstream failure should be distinguishable from FastAPI/ngrok connectivity.
         code=getattr(exc,'status_code',None)
         if code==429:
-            raise HTTPException(429,'Groq 請求過於頻繁，請稍後再試。') from exc
+            headers=getattr(getattr(exc,'response',None),'headers',{})
+            retry=headers.get('retry-after') if headers else None
+            print(f'[Groq RateLimit] status=429 retry-after={retry or "unknown"}',flush=True)
+            raise HTTPException(429,'Groq 額度／頻率限制'+(f'，約 {retry} 秒後再試。' if retry else '，請到 Groq Console 查看。')) from exc
         if code==401:
             raise HTTPException(502,'Groq API Key 無效，請檢查 Colab Secrets。') from exc
+        if code==413:
+            raise HTTPException(413,'Groq 請求內容超過限制，請減少地圖資料或等待 TPM 恢復。') from exc
         if code==400:
             raise HTTPException(502,'Groq 拒絕此次請求（400）。請確認模型支援 Strict Structured Outputs，預設使用 openai/gpt-oss-20b。') from exc
         raise HTTPException(502,'Groq 模型呼叫失敗：'+str(exc)[:180]) from exc
 
 @app.get('/api/health')
-def health():return {'status':'ok','llm_enabled':bool(os.getenv('GROQ_API_KEY')),'provider':'Groq','model':model(),'placement':'LLM only','version':'5.0'}
+def health():return {'status':'ok','llm_enabled':bool(os.getenv('GROQ_API_KEY')),'provider':'Groq','model':model(),'placement':'LLM only','version':'7.0'}
 
 @app.post('/api/map-state')
 def map_state(p:Payload):
     """Same JSON that is sent to the LLM; useful for homework demonstration or debugging."""
     prep=prepare(p)
-    context,_,_=map_context(p,prep)
+    context,_,_,_=map_context(p,prep)
     return context
+
+@app.post('/api/chat-map-state')
+def chat_map_state(p:Payload):
+    """Preview exact complete chat map JSON without invoking Groq."""
+    prep=prepare(p)
+    ctx,_,_,_=map_context(p,prep)
+    return chat_report(p,prep,ctx,[])
 
 @app.post('/api/recommend')
 def recommend(p:Payload):
     require_key()
     prep=prepare(p)
-    ctx,best,coords=map_context(p,prep)
+    ctx,best,coords,anchors=map_context(p,prep)
     remain=p.total_ap-len(p.aps)
-    current=ctx['current_rf_sample']
+    current=ctx['rf']
     if remain<=0:
         return {'status':'budget_reached','remaining':0,'current':current,'recommendation':None,
                 'message':'位置:無\n理由:已達AP總數\n備註:無需新增','method':'Groq LLM'}
-    anchors=ctx['legal_candidates']
     if not anchors:raise HTTPException(422,'沒有合法的室內候選座標。')
     msgs=[
-      {'role':'system','content':style_text()+'\n你是 AP 部署決策者。先考量所有剩餘 AP 的未來分布與房間分工，然後才決定這一顆；不可只追逐目前最弱 RSSI。從合法候選 ID 選一個。JSON 僅回 candidate_id,reason,note，不得創造座標或數值，理由及備註各20字內。'},
-      {'role':'user','content':'完整的精簡地圖狀態 JSON 如下，請分析後選一個合法候選ID。\n'+json.dumps(ctx,ensure_ascii=False,separators=(',',':'))}
+      {'role':'system','content':style_text()+'\n任務：先考慮全部剩餘AP的區域分工，再選本次合法候選ID。只輸出規定JSON。'},
+      {'role':'user','content':'地圖JSON（map=[寬,高,格長m]，budget=[總,已放,剩餘]；tiles為10x10列優先[牆%,可放%,弱訊號%]；walls=[y,x0,x1,材質]，partial表示不完整；candidates=[ID,x,y]，座標左上原點）：'+json.dumps(ctx,ensure_ascii=False,separators=(',',':'))}
     ]
     raw=call_groq(msgs,max_tokens=170,response_format=recommendation_schema(anchors))
     try:
@@ -309,8 +475,15 @@ def recommend(p:Payload):
 @app.post('/api/chat')
 def chat(p:ChatPayload):
     require_key()
+    # If AP1/AP2 are explicitly stated in question, use them for this inference
+    # (without mutating frontend state); otherwise use the actual placed APs.
+    explicit_aps=parse_explicit_aps(p.message)
+    if explicit_aps is not None:
+        if len(explicit_aps)>p.total_ap:
+            raise HTTPException(422,'訊息中的既有 AP 數量超過總 AP 預算。')
+        p=p.model_copy(update={'aps':explicit_aps})
     prep=prepare(p)
-    ctx,best,coords=map_context(p,prep)
+    ctx,best,coords,anchors=map_context(p,prep)
     coords_mentions=re.findall(r'[（(]\s*(\d{1,3})\s*[,，]\s*(\d{1,3})\s*[)）]',p.message)
     spot=[]
     for a,b in coords_mentions[:6]:
@@ -318,19 +491,24 @@ def chat(p:ChatPayload):
         if 0<=x<w and 0<=y<h:
             vals=[float(rx_vector(int(ap['x']),int(ap['y']),np.array([x]),np.array([y]),loss,float(ap.get('power',p.power)),p.freq)[0]) for ap in p.aps]
             spot.append({'coord':[x,y],'wall_material':int(walls[y,x]),'forbidden':bool(forbidden[y,x]),'is_indoor':bool(valid[y,x]),'deployable':bool(usable[y,x]),'rssi_dbm':round(max(vals),2) if vals else None})
-    report={'map_state':{k:v for k,v in ctx.items() if k!='legal_candidates'},'exact_mentioned_coords':spot,
-            'latest_recommendation':p.recommendation if p.recommendation and p.recommendation.get('status')=='ok' else None}
+    report=chat_report(p,prep,ctx,spot)
+    print(f'[Groq ChatMap] full_layout=true candidates={len(ctx["candidates"])} aps={len(p.aps)} budget={p.total_ap} rectangles='+str({k:len(v) for k,v in report['complete_layout'].items() if k.endswith('_rect')}),flush=True)
+    report['latest_recommendation']=p.recommendation if p.recommendation and p.recommendation.get('status')=='ok' else None
+    if is_multi_ap_request(p.message):
+        return plan_many_aps(p,prep,ctx,anchors,report)
     hist=[]
-    for m in p.history[-4:]:
+    for m in p.history[-2:]:
         if m.get('role') in ('user','assistant') and isinstance(m.get('content'),str):
-            hist.append({'role':m['role'],'content':m['content'][:240]})
+            hist.append({'role':m['role'],'content':m['content'][:120]})
     detailed=bool(re.search(r'詳細|完整|步驟|公式|推導|逐一|解釋清楚',p.message))
-    msgs=[{'role':'system','content':style_text()+'\n你是可以自由回答地圖問題的 LLM。一般回答1～2句，60字內。使用者要求詳細說明時可較長。不要捏造數值或自稱已修改地圖。'},
-          {'role':'user','content':'當前地圖 JSON：'+json.dumps(report,ensure_ascii=False,separators=(',',':'))},*hist,
+    msgs=[{'role':'system','content':style_text()+'\n聊天室：預設1～2句，60字內；明確要求詳細才展開。不得編造數值。JSON 的 complete_layout 是完整布局，map_state 含所有合法 candidates。'},
+          {'role':'user','content':'當前完整地圖 JSON：'+json.dumps(report,ensure_ascii=False,separators=(',',':'))},*hist,
           {'role':'user','content':p.message}]
     reply=call_groq(msgs,max_tokens=300 if detailed else 125)
     if not detailed and len(reply)>100:
         reply=reply[:100].rstrip('，、；： ')+'。'
-    return {'reply':reply,'mode':'groq','model':model()}
+    return {'reply':reply,'mode':'groq','model':model(),
+            'map_included':True,'candidates_included':True,'map_layout_complete':True}
 
-app.mount('/',StaticFiles(directory=str(ROOT),html=True),name='frontend')
+# Static frontend lives on GitHub Pages; this service only exposes /api endpoints.
+# app.mount('/', StaticFiles(directory=str(ROOT), html=True), name='frontend')
